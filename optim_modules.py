@@ -6,8 +6,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from logging_utils import get_mean_std_max_min_dict
-from utils import (backward, eval_model, forward, load_base_params,
-                   load_hf_params_to_vllm)
+from utils import (backward, eval_model, forward,
+                   load_base_mlp_from_checkpoint, load_hf_params_to_vllm)
 
 
 class OptimizationAlgorithm(abc.ABC):
@@ -27,7 +27,6 @@ class OptimizationAlgorithm(abc.ABC):
         train_eval,
         base_params,
         decomposed_params,
-        original_model_params,
         metrics_to_log,
         vllm_model=None,
         **kwargs,
@@ -106,7 +105,6 @@ class Reinforce(OptimizationAlgorithm, nn.Module):
         train_eval,
         base_params,
         decomposed_params,
-        original_model_params,
         metrics_to_log,
         vllm_model=None,
         **kwargs,
@@ -143,7 +141,7 @@ class Reinforce(OptimizationAlgorithm, nn.Module):
 
         if use_kl_loss:
             with torch.no_grad():
-                load_base_params(model=model, base_params=original_model_params)
+                load_base_mlp_from_checkpoint(model, model_id)
                 ref_log_probs_list = self.compute_ref_logprobs(
                     model=model,
                     tokenizer=tokenizer,

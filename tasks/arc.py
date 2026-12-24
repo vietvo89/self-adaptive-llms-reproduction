@@ -4,7 +4,7 @@ from datasets import load_dataset
 from fishfarm.models.vllm_model import VLLMModel
 from fishfarm.tasks.ai2_arc import Ai2ArcSample, Ai2ArcTask
 
-from .base import LLAMA3_COT, Task, get_download_dir
+from .base import LLAMA3_COT, Task, get_download_dir, vllm_gpu_memory_utilization
 
 choices = ["A", "B", "C", "D", "E"]
 
@@ -121,7 +121,7 @@ class AI2ArcTask(Task):
         model = vllm.LLM(
             model_id,
             max_model_len=1024,
-            gpu_memory_utilization=0.8,
+            gpu_memory_utilization=vllm_gpu_memory_utilization(),
             enforce_eager=True,
             dtype="bfloat16",
             download_dir=get_download_dir(),

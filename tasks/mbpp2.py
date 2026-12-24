@@ -3,7 +3,7 @@ import vllm
 from fishfarm.models.vllm_model import VLLMModel
 from fishfarm.tasks.evalplus import EvalplusTask, load_dataset
 
-from .base import CODE_PROMPT, Task, get_download_dir
+from .base import CODE_PROMPT, Task, get_download_dir, vllm_gpu_memory_utilization
 
 
 class Mbpp2Task(Task):
@@ -98,7 +98,7 @@ class Mbpp2Task(Task):
         model = vllm.LLM(
             model_id,
             max_model_len=1024,
-            gpu_memory_utilization=0.8,
+            gpu_memory_utilization=vllm_gpu_memory_utilization(),
             enforce_eager=True,
             dtype="bfloat16",
             download_dir=get_download_dir(),

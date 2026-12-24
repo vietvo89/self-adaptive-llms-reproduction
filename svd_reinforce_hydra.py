@@ -124,7 +124,12 @@ def main(cfg):
         test_eval = test_evals[0]
 
     train_data, train_ix, valid_ix = task_loader.get_train_data()
+    # Devices: the decomposed factors, z and the mixing weights live on cuda:0
+    # (next to the vLLM engine, which uses only part of that card). The HF model
+    # and the token inputs stay on cuda:1. W' is composed on cuda:0 and copied
+    # into the HF model on cuda:1.
     gpu = torch.device("cuda:1")
+    factor_gpu = torch.device("cuda:0")
     np_random = np.random.RandomState(seed)
 
     # Load model and tokenizer.
@@ -134,15 +139,11 @@ def main(cfg):
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     base_params = model.state_dict()
 
-    original_model_params = {
-        k: v.clone().detach().cpu() for k, v in base_params.items() if "mlp" in k
-    }
-
     # Load decomposed parameters (saved by decompose_mlp_weights).
     print("Decomposed params found. Loading...")
     decomposed_params = torch.load(decomposed_param_file)
     for k, v in decomposed_params.items():
-        decomposed_params[k] = v.to(torch.bfloat16).to(gpu)
+        decomposed_params[k] = v.to(torch.bfloat16).to(factor_gpu)
 
     if cfg.wandb_log:
         wandb = wandb_init(
@@ -153,7 +154,7 @@ def main(cfg):
         cfg.shakeoff_policy,
         base_params=base_params,
         decomposed_params=decomposed_params,
-        gpu=gpu,
+        gpu=factor_gpu,
     )
 
     optimization_algorithm: OptimizationAlgorithm = hydra.utils.instantiate(
@@ -176,7 +177,7 @@ def main(cfg):
         elif "learnable_params" in load_ckpt:
             learnable_params = torch.load(load_ckpt)
             for k, v in learnable_params.items():
-                learnable_params[k] = v.to(gpu)
+                learnable_params[k] = v.to(factor_gpu)
             assert test_only
             new_params = forward(
                 policy, model, base_params, decomposed_params, learnable_params
@@ -206,7 +207,7 @@ def main(cfg):
             base_params,
             decomposed_params,
             task_loader.target_metric_test,
-            original_model_params,
+            model_id,
         )
         test_data_dict["type"] = "test"
         # Log the results.
@@ -227,7 +228,7 @@ def main(cfg):
                 base_params,
                 decomposed_params,
                 task_loader.target_metric_transfer,
-                original_model_params,
+                model_id,
             )
             transfer_data_dict["type"] = "transfer"
             # Log the results.
@@ -303,7 +304,6 @@ def main(cfg):
             train_eval=train_eval,
             base_params=base_params,
             decomposed_params=decomposed_params,
-            original_model_params=original_model_params,
             metrics_to_log=metrics_to_log,
             vllm_model=vllm_model,
         )
