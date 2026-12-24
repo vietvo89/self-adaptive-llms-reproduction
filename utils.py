@@ -1,3 +1,5 @@
+import json
+import os
 import re
 from copy import deepcopy
 from typing import Dict, Optional
@@ -90,6 +92,42 @@ def load_hf_params_to_vllm(param: Dict, llm: vllm.LLM) -> None:
             .to(model_param.dtype)
             .to(model_param.device)
         )
+
+
+def decompose_mlp_weights(model_id: str, out_path: str, device: str = "cuda:1") -> None:
+    """SVD-decompose every MLP weight matrix: W = U diag(S) V^T.
+
+    Tensors are read one at a time from the safetensors shards, so the full
+    model is never loaded. Each matrix is decomposed on `device` in float32 and
+    the factors are stored in bf16, the precision used when training loads them.
+    Only MLP matrices are kept, because only they are rebuilt from z.
+    """
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+
+    local_dir = snapshot_download(model_id, allow_patterns=["*.safetensors", "*.json"])
+    with open(os.path.join(local_dir, "model.safetensors.index.json")) as f:
+        weight_map = json.load(f)["weight_map"]
+
+    # Group the MLP keys by shard so that each shard is opened once.
+    keys_by_shard: dict = {}
+    for key, shard in weight_map.items():
+        if "mlp" in key:
+            keys_by_shard.setdefault(shard, []).append(key)
+
+    decomposed = {}
+    for shard in sorted(keys_by_shard):
+        with safe_open(os.path.join(local_dir, shard), framework="pt", device="cpu") as f:
+            for key in sorted(keys_by_shard[shard]):
+                print(key)
+                W = f.get_tensor(key).to(device=device, dtype=torch.float32)
+                U, S, V = torch.svd(W)
+                decomposed[f"{key}.U"] = U.to(torch.bfloat16).cpu()
+                decomposed[f"{key}.S"] = S.to(torch.bfloat16).cpu()
+                decomposed[f"{key}.V"] = V.to(torch.bfloat16).cpu()
+                del W, U, S, V
+    torch.save(decomposed, out_path)
+    print(f"Saved {len(decomposed)} tensors to {out_path}")
 
 
 def eval_model(vllm_model, evaluator, ix=None):
@@ -224,6 +262,22 @@ def classify_samples(vllm_model, test_eval):
     return classified_samples
 
 
+def restore_base_weights(model, base_params, original_model_params, vllm_model):
+    """Put the unmodified base model back into the HF model and vLLM.
+
+    `base_params` is `model.state_dict()`, which shares memory with the model.
+    The MLP entries are overwritten by `forward()` during training, so the MLP
+    weights must come from `original_model_params`, a CPU copy taken before
+    training started.
+    """
+    load_base_params(model, original_model_params)
+    base_new = {
+        k: (original_model_params[k] if "mlp" in k else base_params[k])
+        for k in base_params
+    }
+    load_hf_params_to_vllm(base_new, vllm_model.llm)
+
+
 def eval_model_experts_prompt_based(
     vllm_model,
     evaluator,
@@ -233,6 +287,7 @@ def eval_model_experts_prompt_based(
     base_params,
     decomposed_params,
     task_metric,
+    original_model_params,
 ):
     """Evaluate the model using expert models and prompt-based classification."""
     results_by_expert: Dict[str, Dict] = {}
@@ -266,6 +321,12 @@ def eval_model_experts_prompt_based(
                 learnable_params=expert_params,
             )
             load_hf_params_to_vllm(updated_params, vllm_model.llm)
+        else:
+            # No expert for this group (e.g. "other"): restore the base weights so
+            # these answers are not produced by whichever expert was loaded last (C6).
+            restore_base_weights(
+                model, base_params, original_model_params, vllm_model
+            )
 
         # Evaluate current expert model
         evaluation_results = eval_model(vllm_model, evaluator)

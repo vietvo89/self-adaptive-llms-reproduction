@@ -2,13 +2,39 @@ from typing import Tuple
 
 import fishfarm
 import vllm
-from datasets import load_dataset
+from datasets import concatenate_datasets, load_dataset
 from fishfarm.models.vllm_model import VLLMModel
 from fishfarm.tasks.competation_math import (LatexFormatMathTask, MathSample,
                                              last_boxed_only_string,
                                              remove_boxed)
 
 from .base import Task, get_download_dir
+
+
+MATH_SUBJECTS = [
+    "algebra",
+    "counting_and_probability",
+    "geometry",
+    "intermediate_algebra",
+    "number_theory",
+    "prealgebra",
+    "precalculus",
+]
+
+
+def load_math_test_split():
+    """MATH test set (5000 problems).
+
+    hendrycks/competition_math has been disabled on the Hub (DMCA), so the same
+    problems are read from the EleutherAI mirror, one subject config at a time.
+    """
+    parts = [
+        load_dataset("EleutherAI/hendrycks_math", subject, split="test")
+        for subject in MATH_SUBJECTS
+    ]
+    dataset = concatenate_datasets(parts)
+    assert len(dataset) == 5000, f"expected 5000 MATH test problems, got {len(dataset)}"
+    return dataset
 
 
 class MathTask(Task):
@@ -54,7 +80,7 @@ class MathTask(Task):
         self,
     ) -> Tuple:
         res = [None]
-        dataset = load_dataset("hendrycks/competition_math", "main", split="test")
+        dataset = load_math_test_split()
 
         samples = []
         for sample in dataset:

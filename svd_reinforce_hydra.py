@@ -15,7 +15,8 @@ from logging_utils import Metrics, get_mean_std_max_min_dict
 from optim_modules import OptimizationAlgorithm
 from policy import Policy
 from tasks import Task
-from utils import (eval_model, eval_model_experts_prompt_based, forward,
+from utils import (decompose_mlp_weights, eval_model,
+                   eval_model_experts_prompt_based, forward,
                    load_hf_params_to_vllm)
 
 
@@ -78,7 +79,18 @@ def main(cfg):
     model_id = base_model.get_model_id()
     decomposed_param_file = base_model.get_param_file(param_folder_path="")
 
-    extract_svd = cfg.extract_svd or (not os.path.exists(decomposed_param_file))
+    # One-time decomposition (C1). Runs before any model, vLLM engine or dataset
+    # is loaded, then exits; run the same command again to train.
+    if not os.path.exists(decomposed_param_file):
+        print("Decomposed params not found. Decomposing...")
+        decompose_mlp_weights(model_id, decomposed_param_file)
+        print("successfully decomposed model - returning")
+        return
+    if cfg.extract_svd:
+        raise ValueError(
+            f"extract_svd=True but {decomposed_param_file} already exists; "
+            "delete it to decompose again"
+        )
 
     has_training_split = task_loader.has_training_split
     has_transfer_split = task_loader.has_transfer_split
@@ -115,16 +127,10 @@ def main(cfg):
     gpu = torch.device("cuda:1")
     np_random = np.random.RandomState(seed)
 
-    # cpu + float32 for initial SVD decomposition
-    if extract_svd:
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, device_map="cpu", torch_dtype=torch.float32
-        )
-    else:
-        # Load model and tokenizer.
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, device_map="cuda:1", torch_dtype=torch.bfloat16
-        )
+    # Load model and tokenizer.
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, device_map="cuda:1", torch_dtype=torch.bfloat16
+    )
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     base_params = model.state_dict()
 
@@ -132,26 +138,9 @@ def main(cfg):
         k: v.clone().detach().cpu() for k, v in base_params.items() if "mlp" in k
     }
 
-    # Load decomposed parameters.
-    if not os.path.exists(decomposed_param_file):
-        print("Decomposed params not found. Decomposing...")
-        decomposed_params = {}
-        for k, v in base_params.items():
-            if "norm" not in k:
-                print(k)
-                U, S, V = torch.svd(v)
-                decomposed_params[f"{k}.U"] = U
-                decomposed_params[f"{k}.S"] = S
-                decomposed_params[f"{k}.V"] = V
-        torch.save(decomposed_params, decomposed_param_file)
-        print("successfully decomposed model - returning")
-        return
-    elif extract_svd:
-        print(f"ERROR: SVD file already exists at {decomposed_param_file}")
-    else:
-        print("Decomposed params found. Loading...")
-        assert not extract_svd
-        decomposed_params = torch.load(decomposed_param_file)
+    # Load decomposed parameters (saved by decompose_mlp_weights).
+    print("Decomposed params found. Loading...")
+    decomposed_params = torch.load(decomposed_param_file)
     for k, v in decomposed_params.items():
         decomposed_params[k] = v.to(torch.bfloat16).to(gpu)
 
@@ -217,6 +206,7 @@ def main(cfg):
             base_params,
             decomposed_params,
             task_loader.target_metric_test,
+            original_model_params,
         )
         test_data_dict["type"] = "test"
         # Log the results.
@@ -237,6 +227,7 @@ def main(cfg):
                 base_params,
                 decomposed_params,
                 task_loader.target_metric_transfer,
+                original_model_params,
             )
             transfer_data_dict["type"] = "transfer"
             # Log the results.
@@ -281,6 +272,10 @@ def main(cfg):
         print(f"Evaluation results: {data_dict}")
         return
 
+    # Freeze everything first (C2), then enable gradients only for the MLP
+    # parameters that the policy rebuilds. Otherwise backward() also computes
+    # gradients for attention, embeddings and lm_head.
+    model.requires_grad_(False)
     learnable_params = policy.get_learnable_params()
     for k in learnable_params:
         model.get_parameter(k).requires_grad_(True)
