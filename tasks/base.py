@@ -53,6 +53,16 @@ CODE_PROMPT = r"""
 )
 
 
+def vllm_gpu_memory_utilization() -> float:
+    """Share of cuda:0 that vLLM may use.
+
+    The decomposed factors (about 14.5 GB) also live on cuda:0, so vLLM gets a
+    smaller share than the default 0.8. 0.5 ran out of memory in the smoke test;
+    0.4 completed. Override with T2_VLLM_GPU_UTIL.
+    """
+    return float(os.environ.get("T2_VLLM_GPU_UTIL", "0.4"))
+
+
 def get_download_dir():
     if "HF_HOME" in os.environ:
         return os.environ["HF_HOME"] + "/models"

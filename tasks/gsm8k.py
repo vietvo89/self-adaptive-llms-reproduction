@@ -7,7 +7,7 @@ from fishfarm.models.vllm_model import VLLMModel
 from fishfarm.tasks.language_restricted_math import (
     LanguageRestrictedMathTask, MathSample, extract_answer_number)
 
-from .base import Task, get_download_dir
+from .base import Task, get_download_dir, vllm_gpu_memory_utilization
 
 
 class Gsm8kTask(Task):
@@ -98,7 +98,7 @@ class Gsm8kTask(Task):
         model = vllm.LLM(
             model_id,
             max_model_len=1024,
-            gpu_memory_utilization=0.8,
+            gpu_memory_utilization=vllm_gpu_memory_utilization(),
             enforce_eager=True,
             dtype="bfloat16",
             download_dir=get_download_dir(),

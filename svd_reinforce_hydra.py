@@ -15,7 +15,8 @@ from logging_utils import Metrics, get_mean_std_max_min_dict
 from optim_modules import OptimizationAlgorithm
 from policy import Policy
 from tasks import Task
-from utils import (eval_model, eval_model_experts_prompt_based, forward,
+from utils import (decompose_mlp_weights, eval_model,
+                   eval_model_experts_prompt_based, forward,
                    load_hf_params_to_vllm)
 
 
@@ -78,7 +79,18 @@ def main(cfg):
     model_id = base_model.get_model_id()
     decomposed_param_file = base_model.get_param_file(param_folder_path="")
 
-    extract_svd = cfg.extract_svd or (not os.path.exists(decomposed_param_file))
+    # One-time decomposition (C1). Runs before any model, vLLM engine or dataset
+    # is loaded, then exits; run the same command again to train.
+    if not os.path.exists(decomposed_param_file):
+        print("Decomposed params not found. Decomposing...")
+        decompose_mlp_weights(model_id, decomposed_param_file)
+        print("successfully decomposed model - returning")
+        return
+    if cfg.extract_svd:
+        raise ValueError(
+            f"extract_svd=True but {decomposed_param_file} already exists; "
+            "delete it to decompose again"
+        )
 
     has_training_split = task_loader.has_training_split
     has_transfer_split = task_loader.has_transfer_split
@@ -112,48 +124,26 @@ def main(cfg):
         test_eval = test_evals[0]
 
     train_data, train_ix, valid_ix = task_loader.get_train_data()
+    # Devices: the decomposed factors, z and the mixing weights live on cuda:0
+    # (next to the vLLM engine, which uses only part of that card). The HF model
+    # and the token inputs stay on cuda:1. W' is composed on cuda:0 and copied
+    # into the HF model on cuda:1.
     gpu = torch.device("cuda:1")
+    factor_gpu = torch.device("cuda:0")
     np_random = np.random.RandomState(seed)
 
-    # cpu + float32 for initial SVD decomposition
-    if extract_svd:
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, device_map="cpu", torch_dtype=torch.float32
-        )
-    else:
-        # Load model and tokenizer.
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, device_map="cuda:1", torch_dtype=torch.bfloat16
-        )
+    # Load model and tokenizer.
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, device_map="cuda:1", torch_dtype=torch.bfloat16
+    )
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     base_params = model.state_dict()
 
-    original_model_params = {
-        k: v.clone().detach().cpu() for k, v in base_params.items() if "mlp" in k
-    }
-
-    # Load decomposed parameters.
-    if not os.path.exists(decomposed_param_file):
-        print("Decomposed params not found. Decomposing...")
-        decomposed_params = {}
-        for k, v in base_params.items():
-            if "norm" not in k:
-                print(k)
-                U, S, V = torch.svd(v)
-                decomposed_params[f"{k}.U"] = U
-                decomposed_params[f"{k}.S"] = S
-                decomposed_params[f"{k}.V"] = V
-        torch.save(decomposed_params, decomposed_param_file)
-        print("successfully decomposed model - returning")
-        return
-    elif extract_svd:
-        print(f"ERROR: SVD file already exists at {decomposed_param_file}")
-    else:
-        print("Decomposed params found. Loading...")
-        assert not extract_svd
-        decomposed_params = torch.load(decomposed_param_file)
+    # Load decomposed parameters (saved by decompose_mlp_weights).
+    print("Decomposed params found. Loading...")
+    decomposed_params = torch.load(decomposed_param_file)
     for k, v in decomposed_params.items():
-        decomposed_params[k] = v.to(torch.bfloat16).to(gpu)
+        decomposed_params[k] = v.to(torch.bfloat16).to(factor_gpu)
 
     if cfg.wandb_log:
         wandb = wandb_init(
@@ -164,7 +154,7 @@ def main(cfg):
         cfg.shakeoff_policy,
         base_params=base_params,
         decomposed_params=decomposed_params,
-        gpu=gpu,
+        gpu=factor_gpu,
     )
 
     optimization_algorithm: OptimizationAlgorithm = hydra.utils.instantiate(
@@ -187,7 +177,7 @@ def main(cfg):
         elif "learnable_params" in load_ckpt:
             learnable_params = torch.load(load_ckpt)
             for k, v in learnable_params.items():
-                learnable_params[k] = v.to(gpu)
+                learnable_params[k] = v.to(factor_gpu)
             assert test_only
             new_params = forward(
                 policy, model, base_params, decomposed_params, learnable_params
@@ -217,6 +207,7 @@ def main(cfg):
             base_params,
             decomposed_params,
             task_loader.target_metric_test,
+            model_id,
         )
         test_data_dict["type"] = "test"
         # Log the results.
@@ -237,6 +228,7 @@ def main(cfg):
                 base_params,
                 decomposed_params,
                 task_loader.target_metric_transfer,
+                model_id,
             )
             transfer_data_dict["type"] = "transfer"
             # Log the results.
@@ -281,6 +273,10 @@ def main(cfg):
         print(f"Evaluation results: {data_dict}")
         return
 
+    # Freeze everything first (C2), then enable gradients only for the MLP
+    # parameters that the policy rebuilds. Otherwise backward() also computes
+    # gradients for attention, embeddings and lm_head.
+    model.requires_grad_(False)
     learnable_params = policy.get_learnable_params()
     for k in learnable_params:
         model.get_parameter(k).requires_grad_(True)
@@ -308,7 +304,6 @@ def main(cfg):
             train_eval=train_eval,
             base_params=base_params,
             decomposed_params=decomposed_params,
-            original_model_params=original_model_params,
             metrics_to_log=metrics_to_log,
             vllm_model=vllm_model,
         )
